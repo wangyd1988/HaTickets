@@ -25,6 +25,7 @@ from .run_report import (
     DEFAULT_RESULT_JSON,
     EXIT_CONFIG_OR_DEVICE_ERROR,
     EXIT_INTERRUPTED,
+    EXIT_LOCK_CONFLICT,
     EXIT_RETRIES_EXHAUSTED,
     EXIT_SUCCESS,
     EXIT_TERMINAL_FAILURE,
@@ -81,10 +82,33 @@ def main(argv=None) -> int:
     t0 = time.monotonic()
     started_at = datetime.now().astimezone().isoformat()
     bot = None
+    device_lock = None
     exit_code = EXIT_CONFIG_OR_DEVICE_ERROR
     outcome = "config_or_device_error"
     terminal_reason = None
     try:
+        lock_serial = os.environ.get(SERIAL_OVERRIDE_ENV_VAR, "").strip()
+        if (
+            lock_serial
+            and os.environ.get("HATICKETS_DEVICE_LOCK", "").strip() == "1"
+        ):
+            try:
+                from mobile.phone_synergy import DeviceInstanceLock
+            except ImportError:  # pragma: no cover
+                from phone_synergy import DeviceInstanceLock  # type: ignore[no-redef]
+            lock = DeviceInstanceLock(lock_serial)
+            if not lock.acquire():
+                logger.error(
+                    "设备 %s 已被另一个 HaTickets 进程占用，退出以避免互相抢占控制权（exit %d）",
+                    lock_serial,
+                    EXIT_LOCK_CONFLICT,
+                )
+                exit_code = EXIT_LOCK_CONFLICT
+                outcome = "lock_conflict"
+                terminal_reason = f"lock_conflict:{lock_serial}"
+                return exit_code
+            device_lock = lock
+
         try:
             bot = DamaiBot()
         except KeyboardInterrupt:
@@ -117,8 +141,22 @@ def main(argv=None) -> int:
         return exit_code
     finally:
         try:
+            if bot and getattr(bot, "_phone_settings_snapshot", None):
+                try:
+                    from mobile.phone_synergy import restore_phone_settings
+                except ImportError:  # pragma: no cover
+                    from phone_synergy import restore_phone_settings  # type: ignore[no-redef]
+                restore_phone_settings(bot._phone_settings_snapshot)
+        except Exception:
+            pass
+        try:
             if bot and bot.driver:
                 bot.driver.quit()
+        except Exception:
+            pass
+        try:
+            if device_lock is not None:
+                device_lock.release()
         except Exception:
             pass
         # 摘要组装全程 _safe 兜底：残缺 bot / Mock 属性绝不能在 finally 抛异常，

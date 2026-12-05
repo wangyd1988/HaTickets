@@ -105,6 +105,16 @@ def miui_adb_input_enabled() -> bool:
     return os.environ.get("HATICKETS_MIUI_ADB_INPUT", "").strip() == "1"
 
 
+def miui_adb_input_mode() -> str:
+    """Return '1' (force), '0' (disable fallback), or 'auto' (default fallback)."""
+    raw = os.environ.get("HATICKETS_MIUI_ADB_INPUT", "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return "1"
+    if raw in ("0", "false", "no", "off"):
+        return "0"
+    return "auto"
+
+
 def _keycode_for(key) -> int:
     """把 u2 press() 的参数（数字或符号名）统一转成 Android keycode 数字。"""
     if isinstance(key, bool):  # pragma: no cover - 防御 bool 是 int 子类
@@ -138,16 +148,24 @@ class PersistentAdbShell:
         self._connect()
 
     def _connect(self) -> None:
-        cmd = ["adb"]
+        try:
+            from mobile.phone_synergy import resolve_adb_executable
+        except ImportError:  # pragma: no cover
+            from phone_synergy import resolve_adb_executable  # type: ignore[no-redef]
+
+        adb_bin = resolve_adb_executable() or "adb"
+        cmd = [adb_bin]
         if self._serial:
             cmd += ["-s", self._serial]
         cmd += ["shell"]
-        # 二进制管道：避免 Windows 文本模式把 \n 写成 \r\n。
+        # 二进制管道：避免 Windows 文本模式把 \n 写成 \r\n；
+        # stdout/stderr 必须重定向到 DEVNULL，避免长时间连击时未消费的
+        # 管道输出填满 OS 缓冲区导致常驻 shell 死锁阻塞。
         self._proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
 
     def _ensure(self) -> bool:
@@ -183,14 +201,30 @@ class PersistentAdbShell:
                 self._proc = None
 
 
+_PSHELLS: dict[str, PersistentAdbShell] = {}
 _PSHELL = None
 
 
 def get_persistent_shell(serial):
     global _PSHELL
-    if _PSHELL is None:
-        _PSHELL = PersistentAdbShell(serial)
-    return _PSHELL
+    key = serial or ""
+    if key not in _PSHELLS:
+        _PSHELLS[key] = PersistentAdbShell(serial)
+    _PSHELL = _PSHELLS[key]
+    return _PSHELLS[key]
+
+
+def _is_touch_injection_blocked(exc: BaseException) -> bool:
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    return any(
+        token in msg
+        for token in (
+            "securityexception",
+            "inject_events",
+            "injecting to another application",
+            "permission denial",
+        )
+    )
 
 
 def apply_miui_adb_input(d, serial=None) -> bool:
@@ -222,5 +256,81 @@ def apply_miui_adb_input(d, serial=None) -> bool:
     d.long_click = _long_click
     d.swipe = _swipe
     d.press = _press
-    logger.info("已启用 MIUI ADB 输入兼容层（HATICKETS_MIUI_ADB_INPUT=1）")
+    logger.info("已启用 MIUI/HyperOS 常驻 ADB 输入兼容层（serial=%s）", serial or "default")
+    return True
+
+
+def wrap_device_with_adb_fallback(d, serial=None) -> bool:
+    """Wrap u2 touch methods so INJECT_EVENTS/SecurityException auto-falls back to ADB.
+
+    Keeps native u2 performance when allowed, and transparently upgrades to
+    :class:`PersistentAdbShell` the first time any ROM blocks touch injection.
+    """
+    orig_click = getattr(d, "click", None)
+    orig_long_click = getattr(d, "long_click", None)
+    orig_swipe = getattr(d, "swipe", None)
+    orig_press = getattr(d, "press", None)
+    if not callable(orig_click):
+        return False
+
+    switched = {"done": False}
+
+    def _activate_fallback(reason: BaseException) -> None:
+        if not switched["done"]:
+            switched["done"] = True
+            logger.warning(
+                "检测到 ROM 拦截 u2 触摸注入（%s），自动切换为常驻 ADB input 通道",
+                reason,
+            )
+            apply_miui_adb_input(d, serial)
+
+    def _guarded_click(x, y):
+        try:
+            return orig_click(x, y)
+        except Exception as exc:
+            if _is_touch_injection_blocked(exc):
+                _activate_fallback(exc)
+                return d.click(x, y)
+            raise
+
+    def _guarded_long_click(x, y, duration=0.5):
+        if not callable(orig_long_click):
+            return _guarded_click(x, y)
+        try:
+            return orig_long_click(x, y, duration)
+        except Exception as exc:
+            if _is_touch_injection_blocked(exc):
+                _activate_fallback(exc)
+                return d.long_click(x, y, duration)
+            raise
+
+    def _guarded_swipe(sx, sy, ex, ey, duration=0.3, **kw):
+        if not callable(orig_swipe):
+            return None
+        try:
+            return orig_swipe(sx, sy, ex, ey, duration=duration, **kw)
+        except Exception as exc:
+            if _is_touch_injection_blocked(exc):
+                _activate_fallback(exc)
+                return d.swipe(sx, sy, ex, ey, duration=duration, **kw)
+            raise
+
+    def _guarded_press(key, meta=None):
+        if not callable(orig_press):
+            return None
+        try:
+            return orig_press(key) if meta is None else orig_press(key, meta)
+        except Exception as exc:
+            if _is_touch_injection_blocked(exc):
+                _activate_fallback(exc)
+                return d.press(key, meta)
+            raise
+
+    d.click = _guarded_click
+    if callable(orig_long_click):
+        d.long_click = _guarded_long_click
+    if callable(orig_swipe):
+        d.swipe = _guarded_swipe
+    if callable(orig_press):
+        d.press = _guarded_press
     return True

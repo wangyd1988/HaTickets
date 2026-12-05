@@ -77,6 +77,15 @@ KNOWN_CONFIG_KEYS = frozenset(
         "rush_skip_session",
         "rush_skip_price_dump",
         "rush_aggressive_retry",
+        "fallback_price_indices",
+        "clock_sync_enabled",
+        "trigger_advance_ms",
+        "captcha_pause_seconds",
+        "confirm_pre_delay_ms",
+        "keep_screen_awake",
+        "disable_animations",
+        "alert_on_event",
+        "webhook_url",
     }
 )
 
@@ -673,6 +682,15 @@ class Config:
         target_title=None,
         target_venue=None,
         serial=None,
+        fallback_price_indices=None,
+        clock_sync_enabled=False,
+        trigger_advance_ms=0,
+        captcha_pause_seconds=0,
+        confirm_pre_delay_ms=120,
+        keep_screen_awake=False,
+        disable_animations=False,
+        alert_on_event=False,
+        webhook_url=None,
         # Deprecated Appium-era params — accepted for config file compat, ignored
         driver_backend="u2",
         server_url=None,
@@ -790,9 +808,40 @@ class Config:
             ("rush_skip_session", rush_skip_session),
             ("rush_skip_price_dump", rush_skip_price_dump),
             ("rush_aggressive_retry", rush_aggressive_retry),
+            ("clock_sync_enabled", clock_sync_enabled),
+            ("keep_screen_awake", keep_screen_awake),
+            ("disable_animations", disable_animations),
+            ("alert_on_event", alert_on_event),
         ):
             if not isinstance(_value, bool):
                 raise ValueError(f"{_name} 必须是布尔值，实际值: {_value!r}")
+
+        for _name, _value in (
+            ("trigger_advance_ms", trigger_advance_ms),
+            ("captcha_pause_seconds", captcha_pause_seconds),
+            ("confirm_pre_delay_ms", confirm_pre_delay_ms),
+        ):
+            if (
+                not isinstance(_value, int)
+                or isinstance(_value, bool)
+                or _value < 0
+            ):
+                raise ValueError(f"{_name} 必须是非负整数，实际值: {_value!r}")
+
+        if fallback_price_indices is None:
+            normalized_fallbacks = []
+        else:
+            if not isinstance(fallback_price_indices, list) or any(
+                not isinstance(i, int) or isinstance(i, bool) or i < 0
+                for i in fallback_price_indices
+            ):
+                raise ValueError(
+                    f"fallback_price_indices 必须是非负整数列表，实际值: {fallback_price_indices!r}"
+                )
+            normalized_fallbacks = list(fallback_price_indices)
+
+        if webhook_url is not None and not isinstance(webhook_url, str):
+            raise ValueError(f"webhook_url 必须是字符串或 null，实际值: {webhook_url!r}")
 
         self.keyword = keyword.strip()
         self.users = users
@@ -842,6 +891,19 @@ class Config:
             target_venue.strip() if isinstance(target_venue, str) else None
         )
         self.serial = serial.strip() if isinstance(serial, str) else None
+        self.fallback_price_indices = normalized_fallbacks
+        self.clock_sync_enabled = clock_sync_enabled
+        self.trigger_advance_ms = trigger_advance_ms
+        self.captcha_pause_seconds = captcha_pause_seconds
+        self.confirm_pre_delay_ms = confirm_pre_delay_ms
+        self.keep_screen_awake = keep_screen_awake
+        self.disable_animations = disable_animations
+        self.alert_on_event = alert_on_event
+        self.webhook_url = (
+            webhook_url.strip()
+            if isinstance(webhook_url, str) and webhook_url.strip()
+            else None
+        )
 
     def to_dict(self):
         """Return the config as a plain dictionary for rewriting config.jsonc."""
@@ -869,6 +931,15 @@ class Config:
             "rush_skip_session": self.rush_skip_session,
             "rush_skip_price_dump": self.rush_skip_price_dump,
             "rush_aggressive_retry": self.rush_aggressive_retry,
+            "fallback_price_indices": list(self.fallback_price_indices),
+            "clock_sync_enabled": self.clock_sync_enabled,
+            "trigger_advance_ms": self.trigger_advance_ms,
+            "captcha_pause_seconds": self.captcha_pause_seconds,
+            "confirm_pre_delay_ms": self.confirm_pre_delay_ms,
+            "keep_screen_awake": self.keep_screen_awake,
+            "disable_animations": self.disable_animations,
+            "alert_on_event": self.alert_on_event,
+            "webhook_url": self.webhook_url,
         }
 
     @staticmethod
@@ -937,4 +1008,13 @@ class Config:
             target_title=config.get("target_title"),
             target_venue=config.get("target_venue"),
             serial=serial,
+            fallback_price_indices=config.get("fallback_price_indices"),
+            clock_sync_enabled=config.get("clock_sync_enabled", False),
+            trigger_advance_ms=config.get("trigger_advance_ms", 0),
+            captcha_pause_seconds=config.get("captcha_pause_seconds", 0),
+            confirm_pre_delay_ms=config.get("confirm_pre_delay_ms", 120),
+            keep_screen_awake=config.get("keep_screen_awake", False),
+            disable_animations=config.get("disable_animations", False),
+            alert_on_event=config.get("alert_on_event", False),
+            webhook_url=config.get("webhook_url"),
         )

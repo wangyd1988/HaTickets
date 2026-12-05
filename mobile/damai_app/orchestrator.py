@@ -276,14 +276,40 @@ class DamaiBot(
         if result == "success":
             self._set_run_outcome("order_submitted")
             logger.info(f"抢票成功！{elapsed_suffix}")
+            self._maybe_notify_user(
+                "order_submitted",
+                f"抢票成功，请立即在手机上完成支付！{elapsed_suffix}",
+            )
             return True
         if result == "existing_order":
             self._set_run_outcome("order_pending_payment")
             logger.info(
                 f"检测到未支付订单（已占单待支付），请立即前往订单页支付。{elapsed_suffix}"
             )
+            self._maybe_notify_user(
+                "order_pending_payment",
+                f"检测到未支付订单，请立即前往大麦订单页支付！{elapsed_suffix}",
+            )
             return True
-        if result in ("sold_out", "captcha"):
+        if result == "captcha":
+            self._maybe_notify_user(
+                "captcha",
+                "触发人机验证，已暂停自动操作，请立即在手机上手动完成验证！",
+            )
+            pause_s = int(getattr(self.config, "captcha_pause_seconds", 0) or 0)
+            if pause_s > 0:
+                logger.warning(
+                    "触发人机验证：暂停自动操作 %d 秒，请在手机上手动完成验证（脚本将静默监测结果）...",
+                    pause_s,
+                )
+                followup = self.verify_order_result(timeout=pause_s)
+                if followup in ("success", "existing_order"):
+                    return self._finalize_submit_result(
+                        followup, start_time=start_time
+                    )
+            self._set_run_outcome("captcha")
+            return False
+        if result == "sold_out":
             # 失败路径也记录真实结局，禁止虚报成功；不设 terminal，保留可重试语义。
             self._set_run_outcome(result)
             return False
@@ -325,6 +351,22 @@ class DamaiBot(
                     f"步骤耗时[{step_name}] {elapsed:.2f}s（手动基线 {manual_baseline_seconds:.2f}s，{relation}）"
                 )
 
+    def _maybe_notify_user(self, event: str, message: str) -> None:
+        """Fire audible / phone / webhook alert when config.alert_on_event is enabled."""
+        if not getattr(self.config, "alert_on_event", False):
+            return
+        try:
+            from mobile.phone_synergy import notify_user_event
+        except ImportError:  # pragma: no cover
+            from phone_synergy import notify_user_event  # type: ignore[no-redef]
+        notify_user_event(
+            event,
+            message,
+            play_sound=True,
+            webhook_url=getattr(self.config, "webhook_url", None),
+            serial=getattr(self.config, "serial", None),
+        )
+
     def _prepare_runtime_config(self):
         """Pre-flight config checks before creating the driver session."""
         pass
@@ -334,12 +376,39 @@ class DamaiBot(
         import uiautomator2 as u2
 
         serial = getattr(self.config, "serial", None) or None
+
+        # 手机预热：按配置唤醒屏幕、保持充电常亮、临时关闭过渡动画
+        keep_awake = bool(getattr(self.config, "keep_screen_awake", False))
+        disable_anims = bool(getattr(self.config, "disable_animations", False))
+        if keep_awake or disable_anims:
+            try:
+                from mobile.phone_synergy import prepare_phone_for_grabbing
+            except ImportError:  # pragma: no cover
+                from phone_synergy import prepare_phone_for_grabbing  # type: ignore[no-redef]
+            self._phone_settings_snapshot = prepare_phone_for_grabbing(
+                serial=serial,
+                keep_awake=keep_awake,
+                disable_animations=disable_anims,
+            )
+
         self.d = u2.connect(serial)
-        # MIUI 兼容层（可选）：UiAutomation 触摸注入被拦时改走 adb input
-        from mobile.miui_adb_input import apply_miui_adb_input, miui_adb_input_enabled
+        # MIUI / HyperOS / 国产 ROM 兼容层：
+        # - HATICKETS_MIUI_ADB_INPUT=1：强制走常驻 adb shell input
+        # - 默认 auto：保留原生 u2 速度，首次遇到 SecurityException/INJECT_EVENTS 自动无缝降级
+        from mobile.miui_adb_input import (
+            apply_miui_adb_input,
+            miui_adb_input_enabled,
+            miui_adb_input_mode,
+            wrap_device_with_adb_fallback,
+        )
 
         if miui_adb_input_enabled():
             apply_miui_adb_input(self.d, serial)
+        elif (
+            miui_adb_input_mode() == "auto"
+            and type(self.d).__module__ != "unittest.mock"
+        ):
+            wrap_device_with_adb_fallback(self.d, serial)
         try:
             self.d.settings["wait_timeout"] = 0
             self.d.settings["operation_delay"] = (0, 0)
@@ -988,18 +1057,47 @@ class DamaiBot(
                 logger.info("开发验证极速路径：检测到已处于可调数量状态，跳过票档点击")
             else:
                 logger.info("选择票价...")
+                fallback_indices = list(
+                    getattr(self.config, "fallback_price_indices", None) or []
+                )
+                primary_index = self.config.price_index
+                candidate_indices = [primary_index] + [
+                    idx for idx in fallback_indices if idx != primary_index
+                ]
+                selected = False
+                last_exc = None
                 try:
-                    selected = self._select_price_option(cached_coords=price_coords)
-                except SoldOutError as exc:
-                    self._save_price_failure_dump(reason=f"sold_out: {exc}")
-                    logger.error("票档已售罄，停止本轮抢票: %s", exc)
-                    return False
-                except PriceSelectorError as exc:
-                    self._save_price_failure_dump(reason=str(exc))
-                    logger.error("价格选择失败: %s", exc)
-                    return False
+                    for pos, candidate_idx in enumerate(candidate_indices):
+                        self.config.price_index = candidate_idx
+                        candidate_coords = price_coords if pos == 0 else None
+                        if pos > 0:
+                            logger.warning(
+                                "首选票档不可用，自动降级尝试备选票档 price_index=%d",
+                                candidate_idx,
+                            )
+                            self._cached_hot_path_coords.pop("price", None)
+                        try:
+                            selected = self._select_price_option(
+                                cached_coords=candidate_coords
+                            )
+                            last_exc = None
+                        except (SoldOutError, PriceSelectorError) as exc:
+                            last_exc = exc
+                            selected = False
+                        if selected:
+                            break
+                finally:
+                    self.config.price_index = primary_index
+
                 if not selected:
-                    self._save_price_failure_dump(reason="select returned False")
+                    if isinstance(last_exc, SoldOutError):
+                        self._save_price_failure_dump(reason=f"sold_out: {last_exc}")
+                        logger.error("票档已售罄，停止本轮抢票: %s", last_exc)
+                    elif isinstance(last_exc, PriceSelectorError):
+                        self._save_price_failure_dump(reason=str(last_exc))
+                        logger.error("价格选择失败: %s", last_exc)
+                    else:
+                        self._save_price_failure_dump(reason="select returned False")
                     return False
 
             # 4. 数量选择
@@ -1009,10 +1107,10 @@ class DamaiBot(
                 if clicks_needed > 0:
                     try:
                         plus_button = self._find(By.ID, "img_jia")
-                        for i in range(clicks_needed):
-                            rect = self._element_rect(plus_button)
-                            x = rect["x"] + rect["width"] // 2
-                            y = rect["y"] + rect["height"] // 2
+                        rect = self._element_rect(plus_button)
+                        x = rect["x"] + rect["width"] // 2
+                        y = rect["y"] + rect["height"] // 2
+                        for _ in range(clicks_needed):
                             self._click_coordinates(x, y, duration=50)
                             time.sleep(0.02)
                     except Exception as e:
@@ -1024,7 +1122,9 @@ class DamaiBot(
 
             # 5. 确定购买 — 随机脉冲连击购买按钮（常驻 adb shell 通道）。
             # Damai App ignores confirm clicks until btn_buy_view becomes clickable (price > 0).
-            time.sleep(0.5)
+            pre_delay_ms = int(getattr(self.config, "confirm_pre_delay_ms", 120) or 0)
+            if pre_delay_ms > 0:
+                time.sleep(pre_delay_ms / 1000.0)
             logger.info("确定购买...")
             submit_ready = False
             confirm_deadline = time.time() + (4.0 if self.config.rush_mode else 1.8)

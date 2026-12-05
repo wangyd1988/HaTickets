@@ -113,6 +113,29 @@ class SaleWaiterMixin:
         if sell_time.tzinfo is None:
             sell_time = sell_time.replace(tzinfo=_tz_shanghai)
 
+        # 时钟偏移校准 + 可选提前触发量：把本地时间对齐到标准网络时间，
+        # 避免本机时钟慢 500ms~2s 导致 Canvas 快路径晚开枪。
+        clock_offset_ms = 0.0
+        if getattr(self.config, "clock_sync_enabled", False):
+            try:
+                from mobile.phone_synergy import measure_clock_offset_ms
+            except ImportError:  # pragma: no cover
+                from phone_synergy import measure_clock_offset_ms  # type: ignore[no-redef]
+            clock_offset_ms = float(measure_clock_offset_ms() or 0.0)
+
+        trigger_advance_ms = int(getattr(self.config, "trigger_advance_ms", 0) or 0)
+        total_shift_ms = clock_offset_ms + trigger_advance_ms
+        if total_shift_ms != 0:
+            # server_time = local_time + clock_offset_ms
+            # => 当 local_time 到达 sell_time - clock_offset_ms - trigger_advance_ms 时触发
+            sell_time = sell_time - timedelta(milliseconds=total_shift_ms)
+            logger.info(
+                "开售时刻已校准：NTP偏移=%.0fms，提前量=%dms，本地触发时刻=%s",
+                clock_offset_ms,
+                trigger_advance_ms,
+                sell_time.isoformat(),
+            )
+
         now = datetime.now(tz=_tz_shanghai)
         if now >= sell_time:
             logger.info("开售时间已过，跳过等待")
