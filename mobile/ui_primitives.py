@@ -34,6 +34,27 @@ ANDROID_UIAUTOMATOR = "android_uiautomator"
 # 真人手指落点抖动半径（px）：每次坐标点击在目标点周围该半径的圆内
 # 均匀随机偏移，模拟真人连续点击时落点不完全重合的手部抖动。
 _TAP_JITTER_RADIUS_PX = 8
+# 已知控件尺寸时，落点偏移半径不超过控件短边的该比例，保证小控件（勾选框、
+# 票档卡片）上的点击始终落在控件内部，不会因偏移点到框外。
+_TAP_JITTER_MAX_RATIO = 0.25
+
+
+def _jitter_radius_for(size=None):
+    """Return the jitter radius (px) for a target of ``size=(width, height)``.
+
+    ``size`` 为 None 时（仅有坐标、不知道控件尺寸）沿用默认 8px；
+    否则取 min(8px, 短边 * 25%)，控件越小偏移越小。
+    """
+    if not size:
+        return float(_TAP_JITTER_RADIUS_PX)
+    try:
+        width, height = (max(0, int(v)) for v in size)
+    except (TypeError, ValueError):
+        return float(_TAP_JITTER_RADIUS_PX)
+    short_side = min(width, height)
+    if short_side <= 0:
+        return float(_TAP_JITTER_RADIUS_PX)
+    return min(float(_TAP_JITTER_RADIUS_PX), short_side * _TAP_JITTER_MAX_RATIO)
 
 
 class UIPrimitives:
@@ -177,17 +198,17 @@ class UIPrimitives:
     # Click operations
     # ------------------------------------------------------------------
 
-    def _click_coordinates(self, x, y, duration=50):
+    def _click_coordinates(self, x, y, duration=50, size=None):
         """Click a screen coordinate via gesture.
 
-        每次点击在目标点周围半径 8px 的圆内均匀随机偏移
-        （等面积分布：半径按 sqrt(rand) 取样），模拟真人手指
-        落点抖动——连续点击不会落在同一个像素上。
+        每次点击在目标点周围的圆内均匀随机偏移（等面积分布：半径按
+        sqrt(rand) 取样）。默认半径 8px；传入 ``size=(width, height)``
+        时半径收紧为 min(8px, 短边 * 25%)，确保落点始终在控件内部。
         """
         x = int(x)
         y = int(y)
         angle = random.uniform(0, 2 * math.pi)
-        radius = _TAP_JITTER_RADIUS_PX * math.sqrt(random.random())
+        radius = _jitter_radius_for(size) * math.sqrt(random.random())
         x += int(round(math.cos(angle) * radius))
         y += int(round(math.sin(angle) * radius))
         if not self._using_u2():
@@ -208,7 +229,9 @@ class UIPrimitives:
         if rect["width"] > 0 and rect["height"] > 0:
             x = rect["x"] + rect["width"] // 2
             y = rect["y"] + rect["height"] // 2
-            self._click_coordinates(x, y, duration=duration)
+            self._click_coordinates(
+                x, y, duration=duration, size=(rect["width"], rect["height"])
+            )
             return
 
         if hasattr(element, "click"):
@@ -300,15 +323,15 @@ class UIPrimitives:
                 rect = self._element_rect(el)
                 x = rect['x'] + rect['width'] // 2
                 y = rect['y'] + rect['height'] // 2
-                coordinates.append((x, y, value))
+                coordinates.append((x, y, value, (rect['width'], rect['height'])))
             except TimeoutException:
                 logger.warning(f"超时未找到用户: {value}")
             except Exception as e:
                 logger.error(f"查找用户失败 {value}: {e}")
         logger.info(f"成功找到 {len(coordinates)} 个用户")
         # 快速连续点击
-        for i, (x, y, value) in enumerate(coordinates):
-            self._click_coordinates(x, y, duration=30)
+        for i, (x, y, value, size) in enumerate(coordinates):
+            self._click_coordinates(x, y, duration=30, size=size)
             if i < len(coordinates) - 1:
                 time.sleep(0.01)
             logger.debug(f"点击用户: {value}")

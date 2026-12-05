@@ -1111,7 +1111,12 @@ class DamaiBot(
                         x = rect["x"] + rect["width"] // 2
                         y = rect["y"] + rect["height"] // 2
                         for _ in range(clicks_needed):
-                            self._click_coordinates(x, y, duration=50)
+                            self._click_coordinates(
+                                x,
+                                y,
+                                duration=50,
+                                size=(rect["width"], rect["height"]),
+                            )
                             time.sleep(0.02)
                     except Exception as e:
                         logger.error(f"快速点击加号失败: {e}")

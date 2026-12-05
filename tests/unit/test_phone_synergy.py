@@ -262,6 +262,39 @@ class TestCaptchaPauseAndFallbackPrice:
         assert bot.config.price_index == 0  # restored after run
 
 
+class TestBoundedTapJitter:
+    def test_jitter_radius_defaults_without_size(self):
+        from mobile.ui_primitives import _jitter_radius_for
+
+        assert _jitter_radius_for(None) == 8.0
+        assert _jitter_radius_for((0, 0)) == 8.0
+        assert _jitter_radius_for(("bad", 1)) == 8.0
+
+    def test_jitter_radius_shrinks_for_small_controls(self):
+        from mobile.ui_primitives import _jitter_radius_for
+
+        # 大控件仍是 8px 上限；24px 小图标收紧到 6px
+        assert _jitter_radius_for((400, 120)) == 8.0
+        assert _jitter_radius_for((24, 40)) == 6.0
+
+    def test_small_element_taps_always_land_inside_bounds(self):
+        cfg = _make_config()
+        bot = DamaiBot(config=cfg, setup_driver=False)
+        bot.d = MagicMock()
+        bot.driver = bot.d
+        # 20x20 的小勾选框：左上 (100, 200)，中心 (110, 210)
+        el = MagicMock()
+        el.rect = {"x": 100, "y": 200, "width": 20, "height": 20}
+
+        for _ in range(300):
+            bot._click_element_center(el)
+
+        for (cx, cy), _kw in bot.d.click.call_args_list:
+            assert 100 <= cx <= 120 and 200 <= cy <= 220
+            # 半径 = min(8, 20*25%) = 5px
+            assert (cx - 110) ** 2 + (cy - 210) ** 2 <= 6 ** 2
+
+
 class TestExtraPhoneSynergyCoverage:
     def test_miui_adb_input_mode_variants(self, monkeypatch):
         monkeypatch.delenv("HATICKETS_MIUI_ADB_INPUT", raising=False)
